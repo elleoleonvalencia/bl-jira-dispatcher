@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { selectDispatches, pruneProcessed, relayActive } from '../src/dispatch.mjs';
+import { selectDispatches, pruneProcessed, relayActive, alreadyApproved } from '../src/dispatch.mjs';
 
 const now = new Date('2026-11-07T10:00:00Z');
 const ago = (min) => new Date(now.getTime() - min * 60_000).toISOString();
@@ -128,4 +128,18 @@ test('texto del disparo de la rutina y cabeceras', () => {
   const t = routineText('ANALIZADOR', { key: 'KAN-7', fields: { status: { name: 'Analizando' }, summary: 'Algo' } });
   assert.equal(t, 'Ticket KAN-7 (proyecto KAN) en estado «Analizando». Agente: analizador. Título: Algo');
   assert.equal(ROUTINE_HEADERS['anthropic-version'], '2023-06-01');
+});
+
+test('no relanza al Revisor si ya hay un [IA:REVISION] APPROVED después del cambio', () => {
+  const change = '2026-12-30T01:00:00.000Z';
+  assert.equal(alreadyApproved([{ created: '2026-12-30T01:07:00.000Z', text: '[IA:REVISION v1]\nResultado: APPROVED' }], change), true);
+  assert.equal(alreadyApproved([{ created: '2026-12-30T01:07:00.000Z', text: '\\[IA:REVISION v2\\]\nResultado: APPROVED' }], change), true);
+});
+
+test('sí lanza al Revisor si la aprobación es anterior al cambio o no es APPROVED', () => {
+  const change = '2026-12-30T01:00:00.000Z';
+  assert.equal(alreadyApproved([{ created: '2026-12-29T23:00:00.000Z', text: '[IA:REVISION v1]\nResultado: APPROVED' }], change), false);
+  assert.equal(alreadyApproved([{ created: '2026-12-30T01:07:00.000Z', text: '[IA:REVISION v1]\nResultado: CHANGES_REQUESTED' }], change), false);
+  assert.equal(alreadyApproved([{ created: '2026-12-30T01:07:00.000Z', text: '[IA:QA v1]\nResultado: APPROVED' }], change), false);
+  assert.equal(alreadyApproved([], change), false);
 });
