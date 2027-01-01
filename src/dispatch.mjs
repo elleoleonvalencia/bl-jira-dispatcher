@@ -81,6 +81,28 @@ export function relayActive(issue, now = new Date()) {
   return now - added < RELAY_STALE_HOURS * 3_600_000;
 }
 
+/**
+ * Revisor de más (supervisor, 25 y 30/12/2026): el relevo aprueba un ticket y lo deja en «Revisando código» esperando
+ * la fusión; cuando la etiqueta relevo-claude caduca (6 h), el cambio de estado aún no disparado lanzaría al Revisor
+ * otra vez. Si después de ese cambio ya hay un comentario [IA:REVISION …] APPROVED, no hace falta lanzarlo.
+ * comments: [{ created, text }].
+ */
+export function alreadyApproved(comments, changeCreated) {
+  const from = new Date(changeCreated);
+  return comments.some((c) => new Date(c.created) >= from && /^\s*\\?\[IA:REVISION\b/.test(c.text) && /\bAPPROVED\b/.test(c.text));
+}
+
+function adfText(node) {
+  if (!node) return '';
+  if (typeof node.text === 'string') return node.text;
+  return (node.content ?? []).map(adfText).join(node.type === 'paragraph' ? '\n' : '');
+}
+
+async function recentComments(key) {
+  const page = await jira(`/rest/api/3/issue/${key}/comment?orderBy=-created&maxResults=20`);
+  return (page.comments ?? []).map((c) => ({ created: c.created, text: adfText(c.body) }));
+}
+
 export function pruneProcessed(processed, now = new Date()) {
   const limit = now.getTime() - KEEP_PROCESSED_DAYS * 86_400_000;
   return Object.fromEntries(Object.entries(processed).filter(([, at]) => new Date(at).getTime() >= limit));
@@ -200,9 +222,19 @@ async function main() {
 
   let ok = 0;
   let failed = 0;
+  let skipped = 0;
   try {
     for (const d of dispatches) {
       if (dryRun) continue;
+      if (d.agent === 'REVISOR') {
+        const changeCreated = issues.find((i) => i.key === d.key)?.changelog.find((h) => h.id === d.changeId)?.created;
+        const comments = await recentComments(d.key).catch(() => []);
+        if (changeCreated && alreadyApproved(comments, changeCreated)) {
+          state.processed[d.changeId] = now.toISOString(); // ya aprobado: esperando la fusión, no se relanza
+          skipped++;
+          continue;
+        }
+      }
       const r = await callAgent(d.agent, d.key);
       state.processed[d.changeId] = now.toISOString(); // disparado (o fallido y avisado): no repetir
       if (r.ok) ok++;
@@ -213,7 +245,7 @@ async function main() {
       }
     }
   } finally {
-    console.log(`Proyectos: ${keys.length} · tickets revisados: ${issues.length} · disparos: ${dispatches.length}${dryRun ? ' (simulación, no se llamó a ningún agente)' : ` · ok: ${ok} · fallidos: ${failed}`}`);
+    console.log(`Proyectos: ${keys.length} · tickets revisados: ${issues.length} · disparos: ${dispatches.length}${dryRun ? ' (simulación, no se llamó a ningún agente)' : ` · ok: ${ok} · fallidos: ${failed} · revisores saltados (ya aprobados): ${skipped}`}`);
     if (!dryRun && seen.length > 0) {
       // Los cambios que no tocaba disparar se marcan ya; los disparos solo cuando se hicieron (arriba).
       const toDispatch = new Set(dispatches.map((d) => d.changeId));
